@@ -1,0 +1,21 @@
+# Gradle
+.gradle/
+build/
+*/build/
+
+# Android Studio / IntelliJ
+.idea/
+*.iml
+captures/
+.DS_Store
+
+# 本机配置
+local.properties
+
+# 机密与二进制（见 README「运行前准备」）
+app/src/main/assets/usque-bin
+app/src/main/assets/usque-config.json
+app/src/main/jniLibs/
+
+# 日志
+*.log
