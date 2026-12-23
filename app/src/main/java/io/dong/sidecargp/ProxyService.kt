@@ -163,7 +163,10 @@ class ProxyService : Service() {
             val log = File(filesDir, "usque.log")
             val pb = ProcessBuilder(
                 binPath, "-c", cfgPath, "http-proxy",
-                "-b", "127.0.0.1", "-p", USQUE_PORT.toString()
+                "-b", "127.0.0.1", "-p", USQUE_PORT.toString(),
+                // 烂网（如移动宽带 UDP 丢包）下隧道断了要立即重连，
+                // 不能等「有流量才重连」，否则换网后一直 idle 等待 = 连不上
+                "--always-reconnect"
             )
             pb.environment()["HOME"] = filesDir.absolutePath
             pb.environment()["TMPDIR"] = filesDir.absolutePath
@@ -183,6 +186,10 @@ class ProxyService : Service() {
         var beats = 0
         while (!stopFlag) {
             Thread.sleep(5000)
+            // 唤醒锁 60 分钟到期后自动续期（不续的话华为 freezer 会趁机冻结）
+            try {
+                if (wakeLock?.isHeld != true) wakeLock?.acquire(60 * 60 * 1000L)
+            } catch (_: Exception) {}
             if (++beats % 6 == 0) dbg("watch alive")
             try {
                 for ((p, t) in serveThreads) {
