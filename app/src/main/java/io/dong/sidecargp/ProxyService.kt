@@ -295,7 +295,8 @@ class ProxyService : Service() {
 
     private fun handle(conn: Socket) {
         try {
-            conn.soTimeout = 0
+            // 读请求头最多等 10s：浏览器预连接/半开连接不发数据，不能无限占着线程和 fd
+            conn.soTimeout = 10000
             val reader = BufferedReader(InputStreamReader(conn.getInputStream()))
             val reqLine = reader.readLine() ?: return
             dbg("conn from ${conn.inetAddress}: [$reqLine]")
@@ -305,6 +306,7 @@ class ProxyService : Service() {
                 headers.append(line).append("\r\n")
                 if (line.isEmpty()) break
             }
+            conn.soTimeout = 0
             val parts = reqLine.split(" ")
             if (parts.size < 2) { conn.close(); return }
             val method = parts[0]
@@ -331,15 +333,14 @@ class ProxyService : Service() {
             }
 
             if (isTunnelHost(host)) {
-                // 上游回退链：usque 隧道 → dev-sidecar(若装) → 直连
+                // 上游回退链：usque 隧道 → 直连
+                // 注意：31183 是本服务自己的备用监听口，绝不能当上游（会自己连自己死循环）
                 var done = false
                 for (up in arrayOf(
                     Triple("127.0.0.1", USQUE_PORT, true),
-                    Triple("127.0.0.1", 31183, true),
                     Triple(host, port, false)
                 )) {
                     if (done) break
-                    if (up.third && up.second == 31183 && !portOpen(31183)) continue
                     try {
                         done = chain(conn, fwdReq, method, host, port, up.first, up.second, up.third)
                     } catch (_: Exception) {
@@ -347,22 +348,12 @@ class ProxyService : Service() {
                 }
                 if (!done) { conn.close() }
             } else {
-                chain(conn, fwdReq, method, host, port, host, port, false)
+                // 直连失败必须关连接：否则客户端无响应、干等到超时，还会留下一堆 CLOSE_WAIT
+                if (!chain(conn, fwdReq, method, host, port, host, port, false)) conn.close()
             }
         } catch (e: Exception) {
             lastError = "handle: ${e.message}"
             try { conn.close() } catch (_: Exception) {}
-        }
-    }
-
-    private fun portOpen(port: Int): Boolean {
-        return try {
-            val s = Socket()
-            s.connect(InetSocketAddress("127.0.0.1", port), 800)
-            s.close()
-            true
-        } catch (_: Exception) {
-            false
         }
     }
 
