@@ -19,3 +19,6 @@ app/src/main/jniLibs/
 
 # 日志
 *.log
+
+# grokbot 的本地备份快照（含旧 APK/密钥，绝不入库）
+backup-*/

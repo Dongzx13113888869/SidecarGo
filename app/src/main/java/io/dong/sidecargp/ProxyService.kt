@@ -30,18 +30,22 @@ class ProxyService : Service() {
         const val PROXY_PORT = 31181
         const val PROXY_PORT_ALT = 31183
         const val USQUE_PORT = 31190
+        // 31181 被别的程序（例如 Termux 里的旧 xnet）占用时，改在这个端口接系统代理
+        const val FALLBACK_PORT = 31184
 
         @Volatile var serviceRunning = false
         @Volatile var usqueRunning = false
         @Volatile var usqueRestarts = 0
         @Volatile var tunnelProbe = "未探测"
         @Volatile var lastError = ""
+        @Volatile var effectivePort = PROXY_PORT      // 实际在监听、写进系统代理的端口
 
         // 需要走 WARP 隧道的域名后缀
         val TUNNEL_SUFFIXES = listOf(
             "google.com", "googleapis.com", "googleusercontent.com", "gstatic.com",
             "github.com", "githubusercontent.com", "githubassets.com", "ghcr.io",
-            "youtube.com", "ytimg.com", "googlevideo.com",
+            "youtube.com", "ytimg.com", "googlevideo.com", "ggpht.com", "youtu.be",
+            "youtube-nocookie.com", "yt3.googleusercontent.com",
             "twitter.com", "x.com", "twimg.com", "t.co",
             "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
             "telegram.org", "t.me",
@@ -64,6 +68,12 @@ class ProxyService : Service() {
     @Volatile private var tunnelFails = 0
     @Volatile private var lastUsqueRestart = 0L
     private var wakeLock: android.os.PowerManager.WakeLock? = null
+    private var overlayView: android.view.View? = null
+    @Volatile private var listeningPort = 0          // 实际接管系统代理的端口
+    @Volatile private var fallbackStarted = false
+    private val liveSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
+    @Volatile private var lastNetwork: android.net.Network? = null
+    private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
 
     private lateinit var binPath: String
     private lateinit var cfgPath: String
@@ -105,7 +115,7 @@ class ProxyService : Service() {
         binPath = extractBin()
         cfgPath = extractCfg()
 
-        syncSystemProxy(true)
+        // 系统代理等端口真正监听后再设置，避免指向还没绑定或被别人占用的端口
         // 关机/重启前清掉系统代理，避免重启后服务没起来、代理却还挂着把全手机拖死
         try {
             registerReceiver(object : android.content.BroadcastReceiver() {
@@ -115,6 +125,8 @@ class ProxyService : Service() {
             }, android.content.IntentFilter(Intent.ACTION_SHUTDOWN))
         } catch (_: Exception) {}
 
+        showKeepAliveOverlay()
+        registerNetworkWatch()
         startUsque()
         scheduleBootJob()
         thread(name = "usque-watch", isDaemon = true) { supervise() }
@@ -131,6 +143,8 @@ class ProxyService : Service() {
         try { usqueProc?.destroy() } catch (_: Exception) {}
         for (s in servers) try { s.close() } catch (_: Exception) {}
         try { wakeLock?.release() } catch (_: Exception) {}
+        hideKeepAliveOverlay()
+        try { networkCallback?.let { getSystemService(android.net.ConnectivityManager::class.java).unregisterNetworkCallback(it) } } catch (_: Exception) {}
         // 服务真退出时清掉系统代理，否则残留代理会把所有 APP 拖死
         syncSystemProxy(false)
         super.onDestroy()
@@ -163,8 +177,9 @@ class ProxyService : Service() {
             val cr = contentResolver
             if (enable) {
                 android.provider.Settings.Global.putString(cr, "global_http_proxy_host", "127.0.0.1")
-                android.provider.Settings.Global.putString(cr, "global_http_proxy_port", PROXY_PORT.toString())
-                android.provider.Settings.Global.putString(cr, "http_proxy", "127.0.0.1:$PROXY_PORT")
+                val p = if (listeningPort != 0) listeningPort else PROXY_PORT
+                android.provider.Settings.Global.putString(cr, "global_http_proxy_port", p.toString())
+                android.provider.Settings.Global.putString(cr, "http_proxy", "127.0.0.1:$p")
             } else {
                 android.provider.Settings.Global.putString(cr, "http_proxy", ":0")
                 android.provider.Settings.Global.putString(cr, "global_http_proxy_host", null)
@@ -172,6 +187,107 @@ class ProxyService : Service() {
                 android.provider.Settings.Global.putString(cr, "global_http_proxy_exclusion_list", null)
             }
         } catch (_: Exception) {
+        }
+    }
+
+    /** 只有真正在监听的端口才写进系统代理；31181 优先，被占用时用备用端口。 */
+    @Synchronized
+    private fun onListening(port: Int) {
+        if (port == USQUE_PORT) return
+        val prefer = servers.any { try { it.localPort == PROXY_PORT && !it.isClosed } catch (_: Exception) { false } }
+        val target = when {
+            prefer -> PROXY_PORT
+            port == FALLBACK_PORT -> FALLBACK_PORT
+            port == PROXY_PORT_ALT && listeningPort == 0 -> PROXY_PORT_ALT
+            else -> listeningPort
+        }
+        if (target != 0 && target != listeningPort) {
+            listeningPort = target
+            effectivePort = target
+            dbg("system proxy -> 127.0.0.1:$target")
+        }
+        if (listeningPort != 0) syncSystemProxy(true)
+    }
+
+    @Synchronized
+    private fun restartUsque(reason: String) {
+        val old = usqueProc
+        usqueProc = null
+        try { old?.destroy() } catch (_: Exception) {}
+        // 等旧进程真正退出释放 31190，否则新进程绑定失败又退出，陷入重启循环
+        try { old?.waitFor() } catch (_: Exception) {}
+        dbg("restart usque ($reason)")
+        startUsque()
+    }
+
+    private fun closeLiveSockets() {
+        for (s in liveSockets) try { s.close() } catch (_: Exception) {}
+        liveSockets.clear()
+    }
+
+    private fun registerNetworkWatch() {
+        try {
+            val cm = getSystemService(android.net.ConnectivityManager::class.java) ?: return
+            val cb = object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) {
+                    val prev = lastNetwork
+                    lastNetwork = network
+                    if (prev != null && prev != network) {
+                        dbg("default network changed $prev -> $network, restart usque")
+                        thread(isDaemon = true) {
+                            restartUsque("network-change")
+                            closeLiveSockets()
+                        }
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (e: Exception) {
+            dbg("network watch failed ${e.javaClass.simpleName}")
+        }
+    }
+
+    /**
+     * 华为 freezer 会冻结退到后台的进程，冻结期间本地代理不响应，系统代理却还指着它。
+     * 仅有悬浮窗权限不够，进程里要真的挂一个悬浮窗，powergenie 才不会冻结它。
+     * 挂上之后后台也保持系统代理，YouTube 等在后台仍走代理。
+     */
+    private fun showKeepAliveOverlay() {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            try {
+                if (overlayView != null) return@post
+                if (!android.provider.Settings.canDrawOverlays(this)) {
+                    dbg("overlay permission missing, cannot keep alive")
+                    return@post
+                }
+                val wm = getSystemService(android.view.WindowManager::class.java)
+                val v = android.view.View(this)
+                val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+                    android.view.WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                else @Suppress("DEPRECATION") android.view.WindowManager.LayoutParams.TYPE_PHONE
+                val lp = android.view.WindowManager.LayoutParams(
+                    1, 1, type,
+                    android.view.WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        android.view.WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    android.graphics.PixelFormat.TRANSLUCENT
+                )
+                lp.gravity = android.view.Gravity.TOP or android.view.Gravity.START
+                wm.addView(v, lp)
+                overlayView = v
+                dbg("keepalive overlay added")
+            } catch (e: Exception) {
+                dbg("overlay failed ${e.javaClass.simpleName}: ${e.message}")
+            }
+        }
+    }
+
+    private fun hideKeepAliveOverlay() {
+        val v = overlayView ?: return
+        overlayView = null
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            try { getSystemService(android.view.WindowManager::class.java).removeView(v) } catch (_: Exception) {}
         }
     }
 
@@ -226,8 +342,19 @@ class ProxyService : Service() {
 
     private fun supervise() {
         var beats = 0
+        var lastTick = android.os.SystemClock.elapsedRealtime()
         while (!stopFlag) {
             Thread.sleep(5000)
+            val nowTick = android.os.SystemClock.elapsedRealtime()
+            if (nowTick - lastTick > 20_000) {
+                // 循环间隔远大于 5 秒，说明刚被华为 freezer 解冻：隧道和旧连接都已失效
+                dbg("thaw detected gap=${(nowTick - lastTick) / 1000}s, restart usque")
+                restartUsque("thaw")
+                closeLiveSockets()
+            }
+            lastTick = nowTick
+            // 已关闭的客户端 socket 从集合里清掉，避免长时间运行后堆积
+            try { liveSockets.removeIf { it.isClosed } } catch (_: Throwable) {}
             // 唤醒锁 60 分钟到期后自动续期（不续的话华为 freezer 会趁机冻结）
             try {
                 if (wakeLock?.isHeld != true) wakeLock?.acquire(60 * 60 * 1000L)
@@ -287,9 +414,7 @@ class ProxyService : Service() {
                 if (now - lastUsqueRestart > 60000) {   // 最多每分钟重启一次，避免抖动
                     lastUsqueRestart = now
                     dbg("tunnel unhealthy, restart usque")
-                    try { usqueProc?.destroy() } catch (_: Exception) {}
-                    usqueProc = null
-                    startUsque()
+                    restartUsque("tunnel-unhealthy")
                 }
             }
         }
@@ -307,11 +432,19 @@ class ProxyService : Service() {
                     servers.remove(stale)
                 }
                 lastError = "端口 $port 暂不可用(${e.message})，10s 后重试"
+                dbg("bind $port failed: ${e.message}")
+                if (port == PROXY_PORT && !fallbackStarted) {
+                    fallbackStarted = true
+                    dbg("31181 occupied, start fallback listener $FALLBACK_PORT")
+                    serveThreads[FALLBACK_PORT] = thread(name = "proxy-$FALLBACK_PORT", isDaemon = true) { serve(FALLBACK_PORT) }
+                }
                 try { Thread.sleep(10000) } catch (_: Exception) {}
             }
         }
         if (ss == null) return
         servers.add(ss)
+        dbg("listening on $port")
+        onListening(port)
         try {
             while (!stopFlag) {
                 val conn = try {
@@ -322,6 +455,7 @@ class ProxyService : Service() {
                     try { Thread.sleep(1000) } catch (_: Exception) {}
                     continue
                 }
+                liveSockets.add(conn)
                 try {
                     thread(isDaemon = true) { handle(conn) }
                 } catch (t: Throwable) {
@@ -456,6 +590,7 @@ class ProxyService : Service() {
             val upOut = up.getOutputStream()
             val head = StringBuilder()
             val buf = ByteArray(1)
+            up.soTimeout = 15000   // 响应头最多等 15s，防止黑洞上游永远占着线程
             while (true) {
                 val b = try { upIn.read(buf) } catch (e: Exception) { dbg("$host via $upHost head-read-ex ${e.javaClass.simpleName}"); -1 }
                 if (b <= 0) break
