@@ -1,0 +1,477 @@
+package io.dong.sidecargp
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.Service
+import android.content.Intent
+import android.os.Build
+import android.os.IBinder
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.io.OutputStream
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import kotlin.concurrent.thread
+
+/**
+ * 原生代理侧车：内置 usque(WARP MASQUE) 隧道 + 分流 HTTP 代理。
+ * 取代此前 Termux 里的 dev-sidecar + xnet 组合：
+ *  - 代理入口端口 31181 / 31183（与旧 router / sidecar 同端口，客户端配置免改）
+ *  - 命中隧道域名名单的连接转发给 usque(http-proxy 127.0.0.1:31190)
+ *  - 其余直连
+ *  - usque 子进程守护：退出即重启；开机自启（BootReceiver）；前台服务保活
+ */
+class ProxyService : Service() {
+
+    companion object {
+        const val PROXY_PORT = 31181
+        const val PROXY_PORT_ALT = 31183
+        const val USQUE_PORT = 31190
+
+        @Volatile var serviceRunning = false
+        @Volatile var usqueRunning = false
+        @Volatile var usqueRestarts = 0
+        @Volatile var tunnelProbe = "未探测"
+        @Volatile var lastError = ""
+
+        // 需要走 WARP 隧道的域名后缀
+        val TUNNEL_SUFFIXES = listOf(
+            "google.com", "googleapis.com", "googleusercontent.com", "gstatic.com",
+            "github.com", "githubusercontent.com", "githubassets.com", "ghcr.io",
+            "youtube.com", "ytimg.com", "googlevideo.com",
+            "twitter.com", "x.com", "twimg.com", "t.co",
+            "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
+            "telegram.org", "t.me",
+            "wikipedia.org", "wikimedia.org",
+            "facebook.com", "instagram.com", "fbcdn.net",
+            "notion.so", "docker.io", "docker.com"
+        )
+
+        fun isTunnelHost(host: String): Boolean {
+            val h = host.lowercase()
+            return TUNNEL_SUFFIXES.any { h == it || h.endsWith(".$it") }
+        }
+    }
+
+    private var usqueProc: Process? = null
+    private val servers = mutableListOf<ServerSocket>()
+    private val serveThreads = java.util.concurrent.ConcurrentHashMap<Int, Thread>()
+    private val threads = mutableListOf<Thread>()
+    @Volatile private var stopFlag = false
+    @Volatile private var tunnelFails = 0
+    @Volatile private var lastUsqueRestart = 0L
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
+
+    private lateinit var binPath: String
+    private lateinit var cfgPath: String
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        serviceRunning = true
+        val nm = getSystemService(NotificationManager::class.java)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            nm.createNotificationChannel(
+                NotificationChannel("proxy", "代理侧车", NotificationManager.IMPORTANCE_LOW)
+            )
+        }
+        val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, "proxy")
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }.setContentTitle("SidecarGo 代理运行中")
+            .setContentText("端口 $PROXY_PORT / $PROXY_PORT_ALT")
+            .setSmallIcon(android.R.drawable.stat_sys_upload)
+            .setOngoing(true)
+            .build()
+        startForeground(1, notif)
+
+        // 前台服务 + 部分唤醒锁：防止华为 freezer 在后台把进程冻结（冻结时套接字会被 abort）
+        try {
+            val pm = getSystemService(android.os.PowerManager::class.java)
+            wakeLock = pm.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "sidecargp:proxy").apply {
+                setReferenceCounted(false)
+                acquire(60 * 60 * 1000L)
+            }
+        } catch (e: Exception) {
+            lastError = "唤醒锁失败: ${e.message}"
+        }
+
+        binPath = extractBin()
+        cfgPath = extractCfg()
+
+        startUsque()
+        thread(name = "usque-watch", isDaemon = true) { supervise() }
+        for (p in intArrayOf(PROXY_PORT, PROXY_PORT_ALT)) {
+            serveThreads[p] = thread(name = "proxy-$p", isDaemon = true) { serve(p) }
+        }
+        thread(name = "tunnel-probe", isDaemon = true) { probeLoop() }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
+
+    override fun onDestroy() {
+        stopFlag = true
+        try { usqueProc?.destroy() } catch (_: Exception) {}
+        for (s in servers) try { s.close() } catch (_: Exception) {}
+        try { wakeLock?.release() } catch (_: Exception) {}
+        // 进程真要退出时清掉系统代理，否则残留代理会把所有 APP 拖死
+        try {
+            if (checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                android.provider.Settings.Global.putString(contentResolver, "http_proxy", ":0")
+                android.provider.Settings.Global.putString(contentResolver, "global_http_proxy_host", null)
+                android.provider.Settings.Global.putString(contentResolver, "global_http_proxy_port", null)
+            }
+        } catch (_: Exception) {}
+        super.onDestroy()
+        serviceRunning = false
+        usqueRunning = false
+    }
+
+    private fun extractBin(): String {
+        // 优先用安装时解出的 nativeLibraryDir（SELinux 允许 app exec lib 目录文件）
+        val lib = File(applicationInfo.nativeLibraryDir, "libusque.so")
+        if (lib.exists()) {
+            lib.setExecutable(true, false)
+            return lib.absolutePath
+        }
+        val dst = File(filesDir, "usque")
+        assets.open("usque-bin").use { ins ->
+            dst.outputStream().use { out -> ins.copyTo(out) }
+        }
+        dst.setExecutable(true, false)
+        return dst.absolutePath
+    }
+
+    private fun extractCfg(): String {
+        val dst = File(filesDir, "usque-config.json")
+        if (!dst.exists()) {
+            assets.open("usque-config.json").use { ins ->
+                dst.outputStream().use { out -> ins.copyTo(out) }
+            }
+        }
+        return dst.absolutePath
+    }
+
+    private fun startUsque() {
+        try {
+            val log = File(filesDir, "usque.log")
+            val pb = ProcessBuilder(
+                binPath, "-c", cfgPath, "http-proxy",
+                "-b", "127.0.0.1", "-p", USQUE_PORT.toString(),
+                // 烂网（如移动宽带 UDP 丢包）下隧道断了要立即重连，
+                // 不能等「有流量才重连」，否则换网后一直 idle 等待 = 连不上
+                "--always-reconnect"
+            )
+            pb.environment()["HOME"] = filesDir.absolutePath
+            pb.environment()["TMPDIR"] = filesDir.absolutePath
+            pb.redirectErrorStream(true)
+            pb.redirectOutput(ProcessBuilder.Redirect.appendTo(log))
+            val p = pb.start()
+            usqueProc = p
+            usqueRunning = true
+            lastError = ""
+        } catch (e: Exception) {
+            lastError = "usque 启动失败: ${e.message}"
+            usqueRunning = false
+        }
+    }
+
+    private fun supervise() {
+        var beats = 0
+        while (!stopFlag) {
+            Thread.sleep(5000)
+            // 唤醒锁 60 分钟到期后自动续期（不续的话华为 freezer 会趁机冻结）
+            try {
+                if (wakeLock?.isHeld != true) wakeLock?.acquire(60 * 60 * 1000L)
+            } catch (_: Exception) {}
+            if (++beats % 6 == 0) dbg("watch alive")
+            try {
+                for ((p, t) in serveThreads) {
+                    if (!t.isAlive) {
+                        dbg("serve $p dead, restart")
+                        for (s in servers.filter { it.localPort == p }) {
+                            try { s.close() } catch (_: Exception) {}
+                        }
+                        servers.removeAll { it.localPort == p }
+                        serveThreads[p] = thread(name = "proxy-$p", isDaemon = true) { serve(p) }
+                    }
+                }
+            } catch (t: Throwable) {
+                dbg("watch-loop-ex ${t.javaClass.simpleName}")
+            }
+            val p = usqueProc
+            if (p == null || !p.isAlive) {
+                usqueRestarts++
+                val code = try { p?.exitValue() } catch (_: Exception) { -99 }
+                lastError = "usque 退出 code=$code，重启中(第${usqueRestarts}次)"
+                Thread.sleep(3000)
+                if (!stopFlag) startUsque()
+            }
+        }
+    }
+
+    private fun probeLoop() {
+        while (!stopFlag) {
+            Thread.sleep(15000)
+            // 真健康检查：经 usque 建 CONNECT 隧道，拿到 200 才算隧道可用（端口在听不代表 QUIC 没断）
+            var ok = false
+            var detail = ""
+            try {
+                val s = Socket()
+                s.connect(InetSocketAddress("127.0.0.1", USQUE_PORT), 2000)
+                s.soTimeout = 5000
+                s.getOutputStream().write("CONNECT www.gstatic.com:443 HTTP/1.1\r\nHost: www.gstatic.com:443\r\n\r\n".toByteArray())
+                s.getOutputStream().flush()
+                val br = BufferedReader(InputStreamReader(s.getInputStream()))
+                val line = br.readLine() ?: ""
+                ok = line.contains(" 200")
+                detail = line.take(40)
+                s.close()
+            } catch (e: Exception) {
+                detail = e.javaClass.simpleName
+            }
+            tunnelProbe = if (ok) "隧道正常" else "隧道异常($detail)"
+            if (ok) {
+                tunnelFails = 0
+            } else if (++tunnelFails >= 3) {
+                tunnelFails = 0
+                val now = System.currentTimeMillis()
+                if (now - lastUsqueRestart > 60000) {   // 最多每分钟重启一次，避免抖动
+                    lastUsqueRestart = now
+                    dbg("tunnel unhealthy, restart usque")
+                    try { usqueProc?.destroy() } catch (_: Exception) {}
+                    usqueProc = null
+                    startUsque()
+                }
+            }
+        }
+    }
+
+    private fun serve(port: Int) {
+        var ss: ServerSocket? = null
+        while (ss == null && !stopFlag) {
+            try {
+                ss = ServerSocket(port, 32, java.net.InetAddress.getByName("127.0.0.1"))
+            } catch (e: Exception) {
+                val stale = servers.firstOrNull { it.localPort == port }
+                if (stale != null) {
+                    try { stale.close() } catch (_: Exception) {}
+                    servers.remove(stale)
+                }
+                lastError = "端口 $port 暂不可用(${e.message})，10s 后重试"
+                try { Thread.sleep(10000) } catch (_: Exception) {}
+            }
+        }
+        if (ss == null) return
+        servers.add(ss)
+        try {
+            while (!stopFlag) {
+                val conn = try {
+                    ss.accept()
+                } catch (t: Throwable) {
+                    dbg("accept-ex $port ${t.javaClass.simpleName}")
+                    if (stopFlag) break
+                    try { Thread.sleep(1000) } catch (_: Exception) {}
+                    continue
+                }
+                try {
+                    thread(isDaemon = true) { handle(conn) }
+                } catch (t: Throwable) {
+                    dbg("spawn-ex $port ${t.javaClass.simpleName}")
+                    try { conn.close() } catch (_: Exception) {}
+                }
+            }
+        } catch (t: Throwable) {
+            dbg("serve-loop-ex $port ${t.javaClass.simpleName}")
+        }
+        dbg("serve $port exiting")
+    }
+
+    private fun handle(conn: Socket) {
+        try {
+            // 读请求头最多等 10s：浏览器预连接/半开连接不发数据，不能无限占着线程和 fd
+            conn.soTimeout = 10000
+            val reader = BufferedReader(InputStreamReader(conn.getInputStream()))
+            val reqLine = reader.readLine() ?: return
+            dbg("conn from ${conn.inetAddress}: [$reqLine]")
+            val headers = StringBuilder()
+            while (true) {
+                val line = reader.readLine() ?: break
+                headers.append(line).append("\r\n")
+                if (line.isEmpty()) break
+            }
+            conn.soTimeout = 0
+            val parts = reqLine.split(" ")
+            if (parts.size < 2) { conn.close(); return }
+            val method = parts[0]
+            val target = parts[1]
+
+            var host: String
+            var port: Int
+            var fwdReq: String
+            if (method.equals("CONNECT", true)) {
+                val hp = target.split(":")
+                host = hp[0]
+                port = if (hp.size > 1) hp[1].toIntOrNull() ?: 443 else 443
+                fwdReq = "CONNECT $target HTTP/1.1\r\nHost: $target\r\n\r\n"
+            } else {
+                // 绝对 URI: http://host:port/path
+                val noScheme = target.substringAfter("://")
+                val slash = noScheme.indexOf('/')
+                val authority = if (slash >= 0) noScheme.substring(0, slash) else noScheme
+                val path = if (slash >= 0) noScheme.substring(slash) else "/"
+                val hp = authority.split(":")
+                host = hp[0]
+                port = if (hp.size > 1) hp[1].toIntOrNull() ?: 80 else 80
+                fwdReq = reqLine.replaceFirst("://.*?/", "://$host:$port/") + "\r\n" + headers
+            }
+
+            if (isTunnelHost(host)) {
+                // 上游回退链：usque 隧道 → 直连
+                // 注意：31183 是本服务自己的备用监听口，绝不能当上游（会自己连自己死循环）
+                var done = false
+                for (up in arrayOf(
+                    Triple("127.0.0.1", USQUE_PORT, true),
+                    Triple(host, port, false)
+                )) {
+                    if (done) break
+                    try {
+                        done = chain(conn, fwdReq, method, host, port, up.first, up.second, up.third)
+                    } catch (_: Exception) {
+                    }
+                }
+                if (!done) { conn.close() }
+            } else {
+                // 直连失败必须关连接：否则客户端无响应、干等到超时，还会留下一堆 CLOSE_WAIT
+                if (!chain(conn, fwdReq, method, host, port, host, port, false)) conn.close()
+            }
+        } catch (e: Exception) {
+            lastError = "handle: ${e.message}"
+            try { conn.close() } catch (_: Exception) {}
+        }
+    }
+
+    private fun dbg(msg: String) {
+        try {
+            val ts = java.text.SimpleDateFormat("HH:mm:ss").format(java.util.Date())
+            File(filesDir, "proxy.log").appendText("$ts $msg\n")
+        } catch (_: Exception) {}
+    }
+
+    /** 把客户端请求转发到上游；上游为代理(usque/dev-sidecar)时带响应头超时，失败返回 false 交由回退链 */
+    private fun chain(conn: Socket, fwdReq: String, method: String, host: String, port: Int, upHost: String, upPort: Int, isProxy: Boolean): Boolean {
+        val up = Socket()
+        try {
+            up.connect(InetSocketAddress(upHost, upPort), 8000)
+        } catch (e: Exception) {
+            dbg("$host via $upHost:$upPort connect-fail ${e.javaClass.simpleName}")
+            return false
+        }
+        up.tcpNoDelay = true
+        val clOut = conn.getOutputStream()
+        try {
+            if (isProxy) {
+                up.getOutputStream().write(fwdReq.toByteArray())
+                up.getOutputStream().flush()
+            } else if (method.equals("CONNECT", true)) {
+                // 直连上游 + CONNECT：上游是源站而非代理，不发请求行，
+                // 直接回 200 建立隧道后裸 pipe（ws/h2 客户端必需）
+                clOut.write("HTTP/1.1 200 Connection established\r\n\r\n".toByteArray())
+                clOut.flush()
+                thread(isDaemon = true) {
+                    try { pipe(up.getInputStream(), clOut) } catch (e: Exception) { dbg("dpipe1 $host ${e.javaClass.simpleName}") }
+                    try { conn.close() } catch (_: Exception) {}
+                }
+                thread(isDaemon = true) {
+                    try { pipe(conn.getInputStream(), up.getOutputStream()) } catch (e: Exception) { dbg("dpipe2 $host ${e.javaClass.simpleName}") }
+                    try { up.close() } catch (_: Exception) {}
+                }
+                return true
+            } else {
+                up.getOutputStream().write(fwdReq.toByteArray())
+                up.getOutputStream().flush()
+            }
+            if (isProxy) {
+                // 最简模式：上游响应头随 pipe1 原样转发，不做手工头读取
+                dbg("$host simple-pipe via $upHost:$upPort")
+                thread(isDaemon = true) {
+                    try { pipe(up.getInputStream(), clOut) } catch (e: Exception) { dbg("spipe1 $host ${e.javaClass.simpleName}") }
+                    try { conn.close() } catch (_: Exception) {}
+                }
+                thread(isDaemon = true) {
+                    try { pipe(conn.getInputStream(), up.getOutputStream()) } catch (e: Exception) { dbg("spipe2 $host ${e.javaClass.simpleName}") }
+                    try { up.close() } catch (_: Exception) {}
+                }
+                return true
+            }
+            val upIn = up.getInputStream()
+            val upOut = up.getOutputStream()
+            val head = StringBuilder()
+            val buf = ByteArray(1)
+            while (true) {
+                val b = try { upIn.read(buf) } catch (e: Exception) { dbg("$host via $upHost head-read-ex ${e.javaClass.simpleName}"); -1 }
+                if (b <= 0) break
+                head.append(buf[0].toInt().toChar())
+                val s = head.toString()
+                if (s.endsWith("\r\n\r\n")) break
+                if (s.length > 65536) break
+            }
+            if (isProxy) {
+                // 最简模式：上游响应头随 pipe1 原样转发，不做手工头读取
+                dbg("$host simple-pipe via $upHost:$upPort")
+                thread(isDaemon = true) {
+                    try { pipe(up.getInputStream(), clOut) } catch (e: Exception) { dbg("spipe1 $host ${e.javaClass.simpleName}") }
+                    try { conn.close() } catch (_: Exception) {}
+                }
+                thread(isDaemon = true) {
+                    try { pipe(conn.getInputStream(), up.getOutputStream()) } catch (e: Exception) { dbg("spipe2 $host ${e.javaClass.simpleName}") }
+                    try { up.close() } catch (_: Exception) {}
+                }
+                return true
+            }
+            val hs = head.toString().replace("\r\n", " | ")
+            if (isProxy && hs.isEmpty()) {
+                try { up.close() } catch (_: Exception) {}
+                return false
+            }
+            if (isProxy && !hs.contains(" 200")) {
+                try { up.close() } catch (_: Exception) {}
+                return false
+            }
+            up.soTimeout = 0
+            clOut.write(hs.toByteArray())
+            clOut.flush()
+            dbg("$host head->client ok")
+            thread(isDaemon = true) {
+                dbg("pipe1 start $host")
+                try { pipe(upIn, clOut) } catch (e: Exception) { dbg("pipe1 end $host ${e.javaClass.simpleName}") }
+                try { conn.close() } catch (_: Exception) {}
+            }
+            thread(isDaemon = true) {
+                dbg("pipe2 start $host")
+                try { pipe(conn.getInputStream(), upOut) } catch (e: Exception) { dbg("pipe2 end $host ${e.javaClass.simpleName}") }
+                try { up.close() } catch (_: Exception) {}
+            }
+            return true
+        } catch (_: Exception) {
+            try { up.close() } catch (_: Exception) {}
+            return false
+        }
+    }
+
+    private fun pipe(inp: java.io.InputStream, out: OutputStream) {
+        val buf = ByteArray(64 * 1024)
+        while (true) {
+            val n = inp.read(buf)
+            if (n <= 0) break
+            out.write(buf, 0, n)
+            out.flush()
+        }
+    }
+}

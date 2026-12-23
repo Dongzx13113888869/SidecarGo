@@ -1,6 +1,7 @@
 package io.dong.sidecargp
 
 import android.app.Activity
+import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -21,16 +22,13 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        startForegroundService(android.content.Intent(this, ProxyService::class.java))
         // 免电池优化（华为 freezer 的主要开关）
         try {
             val pm = getSystemService(android.os.PowerManager::class.java)
             if (!pm.isIgnoringBatteryOptimizations(packageName)) {
-                startActivity(android.content.Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse("package:$packageName")))
+                startActivity(Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, android.net.Uri.parse("package:$packageName")))
             }
         } catch (_: Exception) {}
-        // 有 WRITE_SECURE_SETTINGS（adb 授权过）时接管系统代理，保证「开着代理就一定生效」
-        syncSystemProxy(true)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(32, 48, 32, 32)
@@ -39,15 +37,18 @@ class MainActivity : Activity() {
         val startBtn = Button(this).apply {
             text = "启动代理"
             setOnClickListener {
-                startForegroundService(android.content.Intent(this@MainActivity, ProxyService::class.java))
+                send(ProxyService.ACTION_UI_FOREGROUND)
                 refreshLoop()
             }
         }
         val stopBtn = Button(this).apply {
             text = "停止代理"
             setOnClickListener {
-                stopService(android.content.Intent(this@MainActivity, ProxyService::class.java))
-                syncSystemProxy(false)   // 代理停了必须清掉系统代理，否则所有 APP 都会挂死
+                // 服务自己清掉系统代理并停止；记住"已停止"，开机后不会再自动接管
+                try {
+                    startService(Intent(this@MainActivity, ProxyService::class.java).setAction(ProxyService.ACTION_STOP))
+                } catch (_: Exception) {}
+                ProxyService.setEnabled(this@MainActivity, false)
             }
         }
         val testBtn = Button(this).apply {
@@ -70,33 +71,40 @@ class MainActivity : Activity() {
         refreshLoop()
     }
 
-    /**
-     * 接管/释放系统全局 HTTP 代理。只有拿到 WRITE_SECURE_SETTINGS（adb 一次性授权）才生效。
-     * 代理开着就设上，代理停了就清掉，避免「残留代理 + 进程死」把所有 APP 拖死。
-     */
-    private fun syncSystemProxy(enable: Boolean) {
+    override fun onStart() {
+        super.onStart()
+        // 回到前台：服务确认端口可用后恢复系统代理
+        send(ProxyService.ACTION_UI_FOREGROUND)
+    }
+
+    override fun onStop() {
+        // 退到后台：先撤掉系统代理，防止随后被华为冻结时其他 APP 卡死
+        // 用户已停止代理时不要再拉起服务
+        if (ProxyService.serviceRunning) send(ProxyService.ACTION_UI_BACKGROUND)
+        else ProxyService.uiForeground = false
+        super.onStop()
+    }
+
+    private fun send(action: String) {
         try {
-            if (checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) != android.content.pm.PackageManager.PERMISSION_GRANTED) return
-            val cr = contentResolver
-            if (enable) {
-                android.provider.Settings.Global.putString(cr, "global_http_proxy_host", "127.0.0.1")
-                android.provider.Settings.Global.putString(cr, "global_http_proxy_port", "31181")
-                android.provider.Settings.Global.putString(cr, "http_proxy", "127.0.0.1:31181")
-            } else {
-                android.provider.Settings.Global.putString(cr, "http_proxy", ":0")
-                android.provider.Settings.Global.putString(cr, "global_http_proxy_host", null)
-                android.provider.Settings.Global.putString(cr, "global_http_proxy_port", null)
-                android.provider.Settings.Global.putString(cr, "global_http_proxy_exclusion_list", null)
-            }
+            startForegroundService(Intent(this, ProxyService::class.java).setAction(action))
         } catch (_: Exception) {}
     }
+
+    private fun systemProxy(): String = try {
+        val h = android.provider.Settings.Global.getString(contentResolver, "global_http_proxy_host")
+        val p = android.provider.Settings.Global.getString(contentResolver, "global_http_proxy_port")
+        if (h.isNullOrEmpty()) "无" else "$h:$p"
+    } catch (_: Exception) { "?" }
 
     private fun refreshLoop() {
         handler.post(object : Runnable {
             override fun run() {
                 statusView.text = buildString {
                     appendLine("服务: ${if (ProxyService.serviceRunning) "运行中" else "未运行"}")
+                    appendLine("代理开关: ${if (ProxyService.isEnabled(this@MainActivity)) "开" else "关"}")
                     appendLine("代理端口: ${ProxyService.PROXY_PORT} / ${ProxyService.PROXY_PORT_ALT}")
+                    appendLine("系统代理: ${systemProxy()}")
                     appendLine("usque: ${if (ProxyService.usqueRunning) "运行中" else "未运行"} (重启 ${ProxyService.usqueRestarts} 次)")
                     appendLine(ProxyService.tunnelProbe)
                     if (ProxyService.lastError.isNotEmpty()) appendLine("错误: ${ProxyService.lastError}")

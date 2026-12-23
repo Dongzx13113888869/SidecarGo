@@ -105,7 +105,18 @@ class ProxyService : Service() {
         binPath = extractBin()
         cfgPath = extractCfg()
 
+        syncSystemProxy(true)
+        // 关机/重启前清掉系统代理，避免重启后服务没起来、代理却还挂着把全手机拖死
+        try {
+            registerReceiver(object : android.content.BroadcastReceiver() {
+                override fun onReceive(c: android.content.Context?, i: Intent?) {
+                    syncSystemProxy(false)
+                }
+            }, android.content.IntentFilter(Intent.ACTION_SHUTDOWN))
+        } catch (_: Exception) {}
+
         startUsque()
+        scheduleBootJob()
         thread(name = "usque-watch", isDaemon = true) { supervise() }
         for (p in intArrayOf(PROXY_PORT, PROXY_PORT_ALT)) {
             serveThreads[p] = thread(name = "proxy-$p", isDaemon = true) { serve(p) }
@@ -120,17 +131,48 @@ class ProxyService : Service() {
         try { usqueProc?.destroy() } catch (_: Exception) {}
         for (s in servers) try { s.close() } catch (_: Exception) {}
         try { wakeLock?.release() } catch (_: Exception) {}
-        // 进程真要退出时清掉系统代理，否则残留代理会把所有 APP 拖死
-        try {
-            if (checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS) == android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                android.provider.Settings.Global.putString(contentResolver, "http_proxy", ":0")
-                android.provider.Settings.Global.putString(contentResolver, "global_http_proxy_host", null)
-                android.provider.Settings.Global.putString(contentResolver, "global_http_proxy_port", null)
-            }
-        } catch (_: Exception) {}
+        // 服务真退出时清掉系统代理，否则残留代理会把所有 APP 拖死
+        syncSystemProxy(false)
         super.onDestroy()
         serviceRunning = false
         usqueRunning = false
+    }
+
+    private fun scheduleBootJob() {
+        try {
+            val jm = getSystemService(android.app.job.JobScheduler::class.java) ?: return
+            if (jm.getPendingJob(1001) != null) return
+            val ji = android.app.job.JobInfo.Builder(
+                1001, android.content.ComponentName(this, BootJob::class.java)
+            )
+                .setPersisted(true)          // 重启后由系统重新排程并拉起
+                .setMinimumLatency(45_000)
+                .setOverrideDeadline(120_000)
+                .build()
+            jm.schedule(ji)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 服务活着才让系统代理生效；服务停了/关机就清掉（需要 WRITE_SECURE_SETTINGS）。 */
+    private fun syncSystemProxy(enable: Boolean) {
+        try {
+            if (checkSelfPermission(android.Manifest.permission.WRITE_SECURE_SETTINGS)
+                != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) return
+            val cr = contentResolver
+            if (enable) {
+                android.provider.Settings.Global.putString(cr, "global_http_proxy_host", "127.0.0.1")
+                android.provider.Settings.Global.putString(cr, "global_http_proxy_port", PROXY_PORT.toString())
+                android.provider.Settings.Global.putString(cr, "http_proxy", "127.0.0.1:$PROXY_PORT")
+            } else {
+                android.provider.Settings.Global.putString(cr, "http_proxy", ":0")
+                android.provider.Settings.Global.putString(cr, "global_http_proxy_host", null)
+                android.provider.Settings.Global.putString(cr, "global_http_proxy_port", null)
+                android.provider.Settings.Global.putString(cr, "global_http_proxy_exclusion_list", null)
+            }
+        } catch (_: Exception) {
+        }
     }
 
     private fun extractBin(): String {
