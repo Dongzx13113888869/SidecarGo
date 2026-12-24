@@ -594,12 +594,14 @@ class ProxyService : Service() {
             }
             val upIn = up.getInputStream()
             val upOut = up.getOutputStream()
+            val headRaw = java.io.ByteArrayOutputStream()   // 原始字节，转发给客户端必须保留真实 CRLF
             val head = StringBuilder()
             val buf = ByteArray(1)
             up.soTimeout = 15000   // 响应头最多等 15s，防止黑洞上游永远占着线程
             while (true) {
                 val b = try { upIn.read(buf) } catch (e: Exception) { dbg("$host via $upHost head-read-ex ${e.javaClass.simpleName}"); -1 }
                 if (b <= 0) break
+                headRaw.write(buf, 0, 1)
                 head.append(buf[0].toInt().toChar())
                 val s = head.toString()
                 if (s.endsWith("\r\n\r\n")) break
@@ -628,9 +630,10 @@ class ProxyService : Service() {
                 return false
             }
             up.soTimeout = 0
-            clOut.write(hs.toByteArray())
+            // 发原始响应头；hs（CRLF 换成 " | "）只用于上面的判断和日志，发给客户端会让对端永远等不到头结束
+            clOut.write(headRaw.toByteArray())
             clOut.flush()
-            dbg("$host head->client ok")
+            dbg("$host head->client ok ${hs.take(160)}")
             thread(isDaemon = true) {
                 dbg("pipe1 start $host")
                 try { pipe(upIn, clOut) } catch (e: Exception) { dbg("pipe1 end $host ${e.javaClass.simpleName}") }
