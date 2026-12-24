@@ -67,6 +67,7 @@ class ProxyService : Service() {
     @Volatile private var stopFlag = false
     @Volatile private var tunnelFails = 0
     @Volatile private var lastUsqueRestart = 0L
+    private var restartBackoff = 0          // 隧道连败重启的指数退避档位（仅探测线程访问）
     private var wakeLock: android.os.PowerManager.WakeLock? = null
     private var overlayView: android.view.View? = null
     @Volatile private var listeningPort = 0          // 实际接管系统代理的端口
@@ -408,12 +409,17 @@ class ProxyService : Service() {
             tunnelProbe = if (ok) "隧道正常" else "隧道异常($detail)"
             if (ok) {
                 tunnelFails = 0
+                restartBackoff = 0      // 隧道恢复即重置退避
             } else if (++tunnelFails >= 3) {
                 tunnelFails = 0
                 val now = System.currentTimeMillis()
-                if (now - lastUsqueRestart > 60000) {   // 最多每分钟重启一次，避免抖动
+                // 指数退避 60s→2min→4min→…≤10min：换到 WARP 被封死的网络时不空转烧电；
+                // 换网本身走 network-change 立即重启，不受退避影响，秒级恢复
+                val backoff = (60_000L shl restartBackoff).coerceAtMost(600_000L)
+                if (now - lastUsqueRestart > backoff) {
                     lastUsqueRestart = now
-                    dbg("tunnel unhealthy, restart usque")
+                    restartBackoff = (restartBackoff + 1).coerceAtMost(4)
+                    dbg("tunnel unhealthy, restart usque (backoff ${backoff / 1000}s)")
                     restartUsque("tunnel-unhealthy")
                 }
             }
