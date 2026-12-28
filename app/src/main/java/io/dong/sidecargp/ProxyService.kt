@@ -39,6 +39,7 @@ class ProxyService : Service() {
         @Volatile var tunnelProbe = "未探测"
         @Volatile var lastError = ""
         @Volatile var effectivePort = PROXY_PORT      // 实际在监听、写进系统代理的端口
+        @Volatile var consecutiveUnhealthy = 0        // 隧道连续异常探测次数（不随退避重置）
 
         // 需要走 WARP 隧道的域名后缀
         val TUNNEL_SUFFIXES = listOf(
@@ -130,6 +131,7 @@ class ProxyService : Service() {
         registerNetworkWatch()
         startUsque()
         scheduleBootJob()
+        try { startForegroundService(android.content.Intent(this, WatchdogService::class.java)) } catch (_: Exception) {}
         thread(name = "usque-watch", isDaemon = true) { supervise() }
         for (p in intArrayOf(PROXY_PORT, PROXY_PORT_ALT)) {
             serveThreads[p] = thread(name = "proxy-$p", isDaemon = true) { serve(p) }
@@ -410,17 +412,31 @@ class ProxyService : Service() {
             if (ok) {
                 tunnelFails = 0
                 restartBackoff = 0      // 隧道恢复即重置退避
-            } else if (++tunnelFails >= 3) {
-                tunnelFails = 0
-                val now = System.currentTimeMillis()
-                // 指数退避 60s→2min→4min→…≤10min：换到 WARP 被封死的网络时不空转烧电；
-                // 换网本身走 network-change 立即重启，不受退避影响，秒级恢复
-                val backoff = (60_000L shl restartBackoff).coerceAtMost(600_000L)
-                if (now - lastUsqueRestart > backoff) {
-                    lastUsqueRestart = now
-                    restartBackoff = (restartBackoff + 1).coerceAtMost(4)
-                    dbg("tunnel unhealthy, restart usque (backoff ${backoff / 1000}s)")
-                    restartUsque("tunnel-unhealthy")
+                consecutiveUnhealthy = 0
+            } else {
+                consecutiveUnhealthy++
+                // 华为 EMUI 会给退到后台的进程发 UDP 封禁（sendmsg: operation not permitted），
+                // 此时重启 usque 子进程没用——整个进程换代才能拿回 UDP 权限（实测 3 小时僵死 vs 换进程即愈）。
+                if (consecutiveUnhealthy >= 8) {
+                    dbg("tunnel dead ${consecutiveUnhealthy} probes, usque restarts didn't help -> recycle process")
+                    consecutiveUnhealthy = 0
+                    restartBackoff = 0
+                    lastUsqueRestart = 0
+                    android.os.Process.killProcess(android.os.Process.myPid())
+                    return
+                }
+                if (++tunnelFails >= 3) {
+                    tunnelFails = 0
+                    val now = System.currentTimeMillis()
+                    // 指数退避 60s→2min→4min→…≤10min：换到 WARP 被封死的网络时不空转烧电；
+                    // 换网本身走 network-change 立即重启，不受退避影响，秒级恢复
+                    val backoff = (60_000L shl restartBackoff).coerceAtMost(600_000L)
+                    if (now - lastUsqueRestart > backoff) {
+                        lastUsqueRestart = now
+                        restartBackoff = (restartBackoff + 1).coerceAtMost(4)
+                        dbg("tunnel unhealthy, restart usque (backoff ${backoff / 1000}s)")
+                        restartUsque("tunnel-unhealthy")
+                    }
                 }
             }
         }

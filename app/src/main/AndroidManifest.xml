@@ -49,6 +49,11 @@
             android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <service
+            android:name=".WatchdogService"
+            android:exported="false"
+            android:process=":watchdog" />
+
+        <service
             android:name=".ProxyTile"
             android:exported="true"
             android:icon="@android:drawable/sym_def_app_icon"
