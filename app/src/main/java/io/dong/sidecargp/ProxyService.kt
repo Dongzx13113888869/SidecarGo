@@ -30,6 +30,8 @@ class ProxyService : Service() {
         const val PROXY_PORT = 31181
         const val PROXY_PORT_ALT = 31183
         const val USQUE_PORT = 31190
+        // 双向 pipe 空闲多久回收连接：死连接不占线程/fd，防堆积导致 accept 半死
+        const val IDLE_REAP_MS = 180_000
         // 31181 被别的程序（例如 Termux 里的旧 xnet）占用时，改在这个端口接系统代理
         const val FALLBACK_PORT = 31184
 
@@ -69,6 +71,7 @@ class ProxyService : Service() {
     @Volatile private var stopFlag = false
     @Volatile private var tunnelFails = 0
     @Volatile private var lastUsqueRestart = 0L
+    @Volatile private var lastTrafficOk = 0L          // 最近一次隧道里流过真实数据的时间（探测毛刺免误杀）
     private var restartBackoff = 0          // 隧道连败重启的指数退避档位（仅探测线程访问）
     private var wakeLock: android.os.PowerManager.WakeLock? = null
     private var overlayView: android.view.View? = null
@@ -130,6 +133,7 @@ class ProxyService : Service() {
 
         showKeepAliveOverlay()
         registerNetworkWatch()
+        killStaleUsque()
         startUsque()
         scheduleBootJob()
         try { startForegroundService(android.content.Intent(this, WatchdogService::class.java)) } catch (_: Exception) {}
@@ -217,11 +221,51 @@ class ProxyService : Service() {
     private fun restartUsque(reason: String) {
         val old = usqueProc
         usqueProc = null
-        try { old?.destroy() } catch (_: Exception) {}
-        // 等旧进程真正退出释放 31190，否则新进程绑定失败又退出，陷入重启循环
-        try { old?.waitFor() } catch (_: Exception) {}
+        stopUsque(old)
+        // 进程被杀后子进程可能变成孤儿，继续占着 31190
+        killStaleUsque()
         dbg("restart usque ($reason)")
         startUsque()
+    }
+
+    private fun stopUsque(proc: Process?) {
+        if (proc == null) return
+        try { proc.destroy() } catch (_: Exception) {}
+        try {
+            if (!proc.waitFor(1500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                proc.destroyForcibly()
+                proc.waitFor(1500, java.util.concurrent.TimeUnit.MILLISECONDS)
+            }
+        } catch (_: Exception) {}
+    }
+
+    /** 清掉不属于当前子进程、但仍监听 31190 的 usque，避免重启后 bind 失败。 */
+    private fun killStaleUsque() {
+        val procDir = File("/proc")
+        val entries = procDir.listFiles() ?: return
+        for (dir in entries) {
+            val pid = dir.name.toIntOrNull() ?: continue
+            if (pid == android.os.Process.myPid()) continue
+            val cmd = try { File(dir, "cmdline").readText().replace('\u0000', ' ') } catch (_: Exception) { continue }
+            if (!cmd.contains("libusque.so") && !cmd.contains("usque")) continue
+            if (!cmd.contains(USQUE_PORT.toString())) continue
+            try {
+                android.os.Process.killProcess(pid)
+                dbg("killed stale usque pid=$pid")
+            } catch (_: Exception) {}
+        }
+        // 等端口释放
+        repeat(10) {
+            try {
+                java.net.ServerSocket().use { ss ->
+                    ss.reuseAddress = true
+                    ss.bind(InetSocketAddress("127.0.0.1", USQUE_PORT))
+                }
+                return
+            } catch (_: Exception) {
+                try { Thread.sleep(200) } catch (_: Exception) {}
+            }
+        }
     }
 
     private fun closeLiveSockets() {
@@ -351,10 +395,13 @@ class ProxyService : Service() {
             Thread.sleep(5000)
             val nowTick = android.os.SystemClock.elapsedRealtime()
             if (nowTick - lastTick > 20_000) {
-                // 循环间隔远大于 5 秒，说明刚被华为 freezer 解冻：隧道和旧连接都已失效
+                // 循环间隔远大于 5 秒，说明刚被系统冻结后 thaw：QUIC 隧道必死，重启 usque；
+                // 直连 TCP 往往还活着，不能全关——全关等于让全网断几秒
                 dbg("thaw detected gap=${(nowTick - lastTick) / 1000}s, restart usque")
                 restartUsque("thaw")
-                closeLiveSockets()
+                tunnelFails = 0
+                consecutiveUnhealthy = 0
+                proxyFails = 0
             }
             lastTick = nowTick
             // 已关闭的客户端 socket 从集合里清掉，避免长时间运行后堆积
@@ -384,7 +431,10 @@ class ProxyService : Service() {
                 val code = try { p?.exitValue() } catch (_: Exception) { -99 }
                 lastError = "usque 退出 code=$code，重启中(第${usqueRestarts}次)"
                 Thread.sleep(3000)
-                if (!stopFlag) startUsque()
+                if (!stopFlag) {
+                    killStaleUsque()
+                    startUsque()
+                }
             }
         }
     }
@@ -397,8 +447,8 @@ class ProxyService : Service() {
             try {
                 val ps = Socket()
                 ps.connect(InetSocketAddress("127.0.0.1", if (listeningPort != 0) listeningPort else PROXY_PORT), 2000)
-                ps.soTimeout = 5000
-                ps.getOutputStream().write("GET http://127.0.0.1:9/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".toByteArray())
+                ps.soTimeout = 8000
+                ps.getOutputStream().write("GET http://sidecargo.health/ HTTP/1.1\r\nHost: sidecargo.health\r\n\r\n".toByteArray())
                 ps.getOutputStream().flush()
                 val pl = BufferedReader(InputStreamReader(ps.getInputStream())).readLine() ?: ""
                 ps.close()
@@ -406,12 +456,15 @@ class ProxyService : Service() {
             } catch (_: Exception) {
                 proxyFails++
             }
-            if (proxyFails >= 4) {
+            if (proxyFails >= 5) {
                 dbg("proxy listener stuck ${proxyFails} probes, recycle process")
                 proxyFails = 0
                 consecutiveUnhealthy = 0
                 restartBackoff = 0
                 lastUsqueRestart = 0
+                stopUsque(usqueProc)
+                usqueProc = null
+                killStaleUsque()
                 android.os.Process.killProcess(android.os.Process.myPid())
                 return
             }
@@ -421,7 +474,7 @@ class ProxyService : Service() {
             try {
                 val s = Socket()
                 s.connect(InetSocketAddress("127.0.0.1", USQUE_PORT), 2000)
-                s.soTimeout = 5000
+                s.soTimeout = 12000
                 s.getOutputStream().write("CONNECT www.gstatic.com:443 HTTP/1.1\r\nHost: www.gstatic.com:443\r\n\r\n".toByteArray())
                 s.getOutputStream().flush()
                 val br = BufferedReader(InputStreamReader(s.getInputStream()))
@@ -432,8 +485,14 @@ class ProxyService : Service() {
             } catch (e: Exception) {
                 detail = e.javaClass.simpleName
             }
-            tunnelProbe = if (ok) "隧道正常" else "隧道异常($detail)"
-            if (ok) {
+            // 最近 60s 隧道里流过真实数据 = 隧道活着；探测超时多半是烂网毛刺，不算数
+            val trafficFresh = System.currentTimeMillis() - lastTrafficOk < 60_000
+            tunnelProbe = when {
+                ok -> "隧道正常"
+                trafficFresh -> "隧道正常(真实流量)"
+                else -> "隧道异常($detail)"
+            }
+            if (ok || trafficFresh) {
                 tunnelFails = 0
                 restartBackoff = 0      // 隧道恢复即重置退避
                 consecutiveUnhealthy = 0
@@ -446,10 +505,13 @@ class ProxyService : Service() {
                     consecutiveUnhealthy = 0
                     restartBackoff = 0
                     lastUsqueRestart = 0
+                    stopUsque(usqueProc)
+                    usqueProc = null
+                    killStaleUsque()
                     android.os.Process.killProcess(android.os.Process.myPid())
                     return
                 }
-                if (++tunnelFails >= 3) {
+                if (++tunnelFails >= 5) {
                     tunnelFails = 0
                     val now = System.currentTimeMillis()
                     // 指数退避 60s→2min→4min→…≤10min：换到 WARP 被封死的网络时不空转烧电；
@@ -520,8 +582,17 @@ class ProxyService : Service() {
             // 读请求头最多等 10s：浏览器预连接/半开连接不发数据，不能无限占着线程和 fd
             conn.soTimeout = 10000
             val reader = BufferedReader(InputStreamReader(conn.getInputStream()))
-            val reqLine = reader.readLine() ?: return
+            val reqLine = reader.readLine()
+            if (reqLine == null) { try { conn.close() } catch (_: Exception) {}; return }
             dbg("conn from ${conn.inetAddress}: [$reqLine]")
+            if (reqLine.contains("sidecargo.health")) {
+                try {
+                    conn.getOutputStream().write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".toByteArray())
+                    conn.getOutputStream().flush()
+                } catch (_: Exception) {}
+                try { conn.close() } catch (_: Exception) {}
+                return
+            }
             val headers = StringBuilder()
             while (true) {
                 val line = reader.readLine() ?: break
@@ -606,14 +677,7 @@ class ProxyService : Service() {
                 // 直接回 200 建立隧道后裸 pipe（ws/h2 客户端必需）
                 clOut.write("HTTP/1.1 200 Connection established\r\n\r\n".toByteArray())
                 clOut.flush()
-                thread(isDaemon = true) {
-                    try { pipe(up.getInputStream(), clOut) } catch (e: Exception) { dbg("dpipe1 $host ${e.javaClass.simpleName}") }
-                    try { conn.close() } catch (_: Exception) {}
-                }
-                thread(isDaemon = true) {
-                    try { pipe(conn.getInputStream(), up.getOutputStream()) } catch (e: Exception) { dbg("dpipe2 $host ${e.javaClass.simpleName}") }
-                    try { up.close() } catch (_: Exception) {}
-                }
+                pipePair(conn, up, host, "dpipe")
                 return true
             } else {
                 up.getOutputStream().write(fwdReq.toByteArray())
@@ -622,14 +686,7 @@ class ProxyService : Service() {
             if (isProxy) {
                 // 最简模式：上游响应头随 pipe1 原样转发，不做手工头读取
                 dbg("$host simple-pipe via $upHost:$upPort")
-                thread(isDaemon = true) {
-                    try { pipe(up.getInputStream(), clOut) } catch (e: Exception) { dbg("spipe1 $host ${e.javaClass.simpleName}") }
-                    try { conn.close() } catch (_: Exception) {}
-                }
-                thread(isDaemon = true) {
-                    try { pipe(conn.getInputStream(), up.getOutputStream()) } catch (e: Exception) { dbg("spipe2 $host ${e.javaClass.simpleName}") }
-                    try { up.close() } catch (_: Exception) {}
-                }
+                pipePair(conn, up, host, "spipe", markTraffic = true)
                 return true
             }
             val upIn = up.getInputStream()
@@ -650,14 +707,7 @@ class ProxyService : Service() {
             if (isProxy) {
                 // 最简模式：上游响应头随 pipe1 原样转发，不做手工头读取
                 dbg("$host simple-pipe via $upHost:$upPort")
-                thread(isDaemon = true) {
-                    try { pipe(up.getInputStream(), clOut) } catch (e: Exception) { dbg("spipe1 $host ${e.javaClass.simpleName}") }
-                    try { conn.close() } catch (_: Exception) {}
-                }
-                thread(isDaemon = true) {
-                    try { pipe(conn.getInputStream(), up.getOutputStream()) } catch (e: Exception) { dbg("spipe2 $host ${e.javaClass.simpleName}") }
-                    try { up.close() } catch (_: Exception) {}
-                }
+                pipePair(conn, up, host, "spipe", markTraffic = true)
                 return true
             }
             val hs = head.toString().replace("\r\n", " | ")
@@ -669,21 +719,11 @@ class ProxyService : Service() {
                 try { up.close() } catch (_: Exception) {}
                 return false
             }
-            up.soTimeout = 0
             // 发原始响应头；hs（CRLF 换成 " | "）只用于上面的判断和日志，发给客户端会让对端永远等不到头结束
             clOut.write(headRaw.toByteArray())
             clOut.flush()
             dbg("$host head->client ok ${hs.take(160)}")
-            thread(isDaemon = true) {
-                dbg("pipe1 start $host")
-                try { pipe(upIn, clOut) } catch (e: Exception) { dbg("pipe1 end $host ${e.javaClass.simpleName}") }
-                try { conn.close() } catch (_: Exception) {}
-            }
-            thread(isDaemon = true) {
-                dbg("pipe2 start $host")
-                try { pipe(conn.getInputStream(), upOut) } catch (e: Exception) { dbg("pipe2 end $host ${e.javaClass.simpleName}") }
-                try { up.close() } catch (_: Exception) {}
-            }
+            pipePair(conn, up, host, "fpipe")
             return true
         } catch (_: Exception) {
             try { up.close() } catch (_: Exception) {}
@@ -691,13 +731,37 @@ class ProxyService : Service() {
         }
     }
 
-    private fun pipe(inp: java.io.InputStream, out: OutputStream) {
+    private fun pipe(inp: java.io.InputStream, out: OutputStream, onFirst: (() -> Unit)? = null) {
         val buf = ByteArray(64 * 1024)
+        var first = onFirst == null
         while (true) {
             val n = inp.read(buf)
             if (n <= 0) break
+            if (!first) { first = true; onFirst?.invoke() }
             out.write(buf, 0, n)
             out.flush()
+        }
+    }
+
+    /**
+     * 双向 pipe：任一侧结束就把两端都关掉（不再留一边吊着 CLOSE_WAIT）；
+     * 两端各设 180s 空闲超时，死连接自动回收，防线程/fd 堆积导致 accept 半死。
+     * markTraffic：经 usque 的管道，第一块真实数据算一次「隧道确认」——
+     * 之后探测超时不再被当成隧道死亡（烂网毛刺免误杀），但 UDP 被封时无数据、照样触发回收。
+     */
+    private fun pipePair(conn: Socket, up: Socket, host: String, tag: String, markTraffic: Boolean = false) {
+        try { conn.soTimeout = IDLE_REAP_MS } catch (_: Exception) {}
+        try { up.soTimeout = IDLE_REAP_MS } catch (_: Exception) {}
+        val onFirst: (() -> Unit)? = if (markTraffic) ({ lastTrafficOk = System.currentTimeMillis() }) else null
+        thread(isDaemon = true) {
+            try { pipe(up.getInputStream(), conn.getOutputStream(), onFirst) } catch (e: Exception) { dbg("$tag $host ${e.javaClass.simpleName}") }
+            try { conn.close() } catch (_: Exception) {}
+            try { up.close() } catch (_: Exception) {}
+        }
+        thread(isDaemon = true) {
+            try { pipe(conn.getInputStream(), up.getOutputStream()) } catch (e: Exception) { dbg("$tag $host ${e.javaClass.simpleName}") }
+            try { conn.close() } catch (_: Exception) {}
+            try { up.close() } catch (_: Exception) {}
         }
     }
 }
