@@ -40,6 +40,7 @@ class ProxyService : Service() {
         @Volatile var lastError = ""
         @Volatile var effectivePort = PROXY_PORT      // 实际在监听、写进系统代理的端口
         @Volatile var consecutiveUnhealthy = 0        // 隧道连续异常探测次数（不随退避重置）
+        @Volatile var proxyFails = 0                  // 代理监听口连续无响应次数（accept 半死检测）
 
         // 需要走 WARP 隧道的域名后缀
         val TUNNEL_SUFFIXES = listOf(
@@ -391,6 +392,29 @@ class ProxyService : Service() {
     private fun probeLoop() {
         while (!stopFlag) {
             Thread.sleep(15000)
+            // 代理监听口自检：accept 半死时 TCP 能连上但永远不回响应；
+            // 用 127.0.0.1:9（discard，秒拒）探一次，5s 内拿不到响应行 = 卡死
+            try {
+                val ps = Socket()
+                ps.connect(InetSocketAddress("127.0.0.1", if (listeningPort != 0) listeningPort else PROXY_PORT), 2000)
+                ps.soTimeout = 5000
+                ps.getOutputStream().write("GET http://127.0.0.1:9/ HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".toByteArray())
+                ps.getOutputStream().flush()
+                val pl = BufferedReader(InputStreamReader(ps.getInputStream())).readLine() ?: ""
+                ps.close()
+                if (pl.startsWith("HTTP/")) proxyFails = 0 else proxyFails++
+            } catch (_: Exception) {
+                proxyFails++
+            }
+            if (proxyFails >= 4) {
+                dbg("proxy listener stuck ${proxyFails} probes, recycle process")
+                proxyFails = 0
+                consecutiveUnhealthy = 0
+                restartBackoff = 0
+                lastUsqueRestart = 0
+                android.os.Process.killProcess(android.os.Process.myPid())
+                return
+            }
             // 真健康检查：经 usque 建 CONNECT 隧道，拿到 200 才算隧道可用（端口在听不代表 QUIC 没断）
             var ok = false
             var detail = ""

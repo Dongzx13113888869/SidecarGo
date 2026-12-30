@@ -21,7 +21,7 @@ class WatchdogService : Service() {
             val nm = getSystemService(NotificationManager::class.java)
             val ch = NotificationChannel("wdog", "SidecarGo 看门狗", NotificationManager.IMPORTANCE_MIN)
             nm.createNotificationChannel(ch)
-            val notif: Notification = android.app.Notification.Builder(this)
+            val notif: Notification = android.app.Notification.Builder(this, "wdog")
                 .setSmallIcon(android.R.drawable.stat_sys_upload)
                 .setOngoing(true)
                 .setContentTitle("SidecarGo")
