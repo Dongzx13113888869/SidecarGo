@@ -80,6 +80,7 @@ class ProxyService : Service() {
     private val liveSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
     @Volatile private var lastNetwork: android.net.Network? = null
     private var networkCallback: android.net.ConnectivityManager.NetworkCallback? = null
+    private var wifiReceiver: android.content.BroadcastReceiver? = null
 
     private lateinit var binPath: String
     private lateinit var cfgPath: String
@@ -153,6 +154,7 @@ class ProxyService : Service() {
         try { wakeLock?.release() } catch (_: Exception) {}
         hideKeepAliveOverlay()
         try { networkCallback?.let { getSystemService(android.net.ConnectivityManager::class.java).unregisterNetworkCallback(it) } } catch (_: Exception) {}
+        try { wifiReceiver?.let { unregisterReceiver(it) } } catch (_: Exception) {}
         // 服务真退出时清掉系统代理，否则残留代理会把所有 APP 拖死
         syncSystemProxy(false)
         super.onDestroy()
@@ -294,6 +296,34 @@ class ProxyService : Service() {
         } catch (e: Exception) {
             dbg("network watch failed ${e.javaClass.simpleName}")
         }
+        // Wi-Fi 切 SSID（如从 Chungjee 切到 zhixian-5G）时 network id 往往不变，onAvailable 不触发，
+        // usque 会抱着旧网络的死 socket 假死。监听 Wi-Fi 连接广播，连上就重建隧道。
+        try {
+            val rec = object : android.content.BroadcastReceiver() {
+                override fun onReceive(c: android.content.Context?, i: Intent?) {
+                    val ni: android.net.NetworkInfo? = try {
+                        @Suppress("DEPRECATION")
+                        i?.getParcelableExtra(android.net.wifi.WifiManager.EXTRA_NETWORK_INFO)
+                    } catch (_: Exception) { null }
+                    if (ni?.isConnected == true) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastUsqueRestart > 8000) {
+                            lastUsqueRestart = now
+                            dbg("wifi connected, restart usque")
+                            thread(isDaemon = true) {
+                                restartUsque("wifi-connected")
+                                closeLiveSockets()
+                            }
+                        }
+                    }
+                }
+            }
+            @Suppress("DEPRECATION")
+            applicationContext.registerReceiver(rec, android.content.IntentFilter(android.net.wifi.WifiManager.NETWORK_STATE_CHANGED_ACTION))
+            wifiReceiver = rec
+        } catch (e: Exception) {
+            dbg("wifi watch failed ${e.javaClass.simpleName}")
+        }
     }
 
     /**
@@ -391,9 +421,41 @@ class ProxyService : Service() {
     private fun supervise() {
         var beats = 0
         var lastTick = android.os.SystemClock.elapsedRealtime()
+        // 只扫本进程启动后新增的 usque 日志（旧日志里的 abort 不代表当前进程被掐）
+        val usqueLog = File(filesDir, "usque.log")
+        var logPos = if (usqueLog.exists()) usqueLog.length() else 0L
+        var logTail = ""
         while (!stopFlag) {
             Thread.sleep(5000)
             val nowTick = android.os.SystemClock.elapsedRealtime()
+            // EMUI/HarmonyOS 掐后台 UDP 的实锤特征：进程级毒化，换 usque 子进程没用，
+            // 必须立刻让整个 app 换进程才能拿回 UDP 权限（旧版靠 8 次探测≈5 分钟才回收，太慢）
+            try {
+                if (usqueLog.exists()) {
+                    val len = usqueLog.length()
+                    if (len > logPos) {
+                        java.io.RandomAccessFile(usqueLog, "r").use { raf ->
+                            raf.seek(logPos)
+                            val buf = ByteArray((len - logPos).toInt().coerceAtMost(65536))
+                            val got = raf.read(buf)
+                            if (got > 0) {
+                                // 只把上一块的尾部字符串拼到新块前，衔接跨块特征；绝不回读旧日志（否则自测行会反复触发）
+                                val s = logTail + String(buf, 0, got)
+                                if (s.contains("operation not permitted") || s.contains("software caused connection abort")) {
+                                    // 实锤毒化，不受冷却限制
+                                    recycle("system aborted UDP", force = true)
+                                    return
+                                }
+                                logTail = s.takeLast(64)
+                            }
+                        }
+                        logPos = len
+                    } else if (len < logPos) {
+                        logPos = len
+                        logTail = ""
+                    }
+                }
+            } catch (_: Exception) {}
             if (nowTick - lastTick > 20_000) {
                 // 循环间隔远大于 5 秒，说明刚被系统冻结后 thaw：QUIC 隧道必死，重启 usque；
                 // 直连 TCP 往往还活着，不能全关——全关等于让全网断几秒
@@ -442,80 +504,69 @@ class ProxyService : Service() {
     private fun probeLoop() {
         while (!stopFlag) {
             Thread.sleep(15000)
-            // 代理监听口自检：accept 半死时 TCP 能连上但永远不回响应；
-            // 用 127.0.0.1:9（discard，秒拒）探一次，5s 内拿不到响应行 = 卡死
+            // 代理监听口自检：accept 半死时 TCP 能连上但永远不回响应；5s 内拿不到响应行 = 卡死
             try {
                 val ps = Socket()
-                ps.connect(InetSocketAddress("127.0.0.1", if (listeningPort != 0) listeningPort else PROXY_PORT), 2000)
-                ps.soTimeout = 8000
-                ps.getOutputStream().write("GET http://sidecargo.health/ HTTP/1.1\r\nHost: sidecargo.health\r\n\r\n".toByteArray())
-                ps.getOutputStream().flush()
-                val pl = BufferedReader(InputStreamReader(ps.getInputStream())).readLine() ?: ""
-                ps.close()
-                if (pl.startsWith("HTTP/")) proxyFails = 0 else proxyFails++
+                try {
+                    ps.connect(InetSocketAddress("127.0.0.1", if (listeningPort != 0) listeningPort else PROXY_PORT), 2000)
+                    ps.soTimeout = 5000
+                    ps.getOutputStream().write("GET http://sidecargo.health/ HTTP/1.1\r\nHost: sidecargo.health\r\n\r\n".toByteArray())
+                    ps.getOutputStream().flush()
+                    val pl = BufferedReader(InputStreamReader(ps.getInputStream())).readLine() ?: ""
+                    if (pl.startsWith("HTTP/")) proxyFails = 0 else proxyFails++
+                } finally { try { ps.close() } catch (_: Exception) {} }
             } catch (_: Exception) {
                 proxyFails++
             }
             if (proxyFails >= 5) {
-                dbg("proxy listener stuck ${proxyFails} probes, recycle process")
+                if (recycle("proxy listener stuck ${proxyFails} probes")) return
                 proxyFails = 0
-                consecutiveUnhealthy = 0
-                restartBackoff = 0
-                lastUsqueRestart = 0
-                stopUsque(usqueProc)
-                usqueProc = null
-                killStaleUsque()
-                android.os.Process.killProcess(android.os.Process.myPid())
-                return
             }
-            // 真健康检查：经 usque 建 CONNECT 隧道，拿到 200 才算隧道可用（端口在听不代表 QUIC 没断）
+            // 端到端隧道健康检查：经 usque 建 CONNECT 到明文 80 口并真发一个 HTTP 请求，
+            // 必须拿到 HTTP 响应行才算隧道可用（usque 对 CONNECT 秒回 200 但数据面死时，旧探测会误判正常）
             var ok = false
             var detail = ""
             try {
                 val s = Socket()
-                s.connect(InetSocketAddress("127.0.0.1", USQUE_PORT), 2000)
-                s.soTimeout = 12000
-                s.getOutputStream().write("CONNECT www.gstatic.com:443 HTTP/1.1\r\nHost: www.gstatic.com:443\r\n\r\n".toByteArray())
-                s.getOutputStream().flush()
-                val br = BufferedReader(InputStreamReader(s.getInputStream()))
-                val line = br.readLine() ?: ""
-                ok = line.contains(" 200")
-                detail = line.take(40)
-                s.close()
+                try {
+                    s.connect(InetSocketAddress("127.0.0.1", USQUE_PORT), 2000)
+                    s.soTimeout = 10000
+                    val out = s.getOutputStream()
+                    out.write("CONNECT www.gstatic.com:80 HTTP/1.1\r\nHost: www.gstatic.com:80\r\n\r\n".toByteArray())
+                    out.flush()
+                    val br = BufferedReader(InputStreamReader(s.getInputStream()))
+                    val l1 = br.readLine() ?: ""
+                    detail = l1.take(40)
+                    if (l1.contains(" 200")) {
+                        // 吃掉 CONNECT 响应剩余头（到空行为止）
+                        while (true) { val h = br.readLine() ?: break; if (h.isEmpty()) break }
+                        out.write("GET /generate_204 HTTP/1.0\r\nHost: www.gstatic.com\r\nConnection: close\r\n\r\n".toByteArray())
+                        out.flush()
+                        val l2 = br.readLine() ?: ""
+                        detail = l2.take(40)
+                        ok = l2.startsWith("HTTP/")
+                    }
+                } finally { try { s.close() } catch (_: Exception) {} }
             } catch (e: Exception) {
                 detail = e.javaClass.simpleName
             }
-            // 最近 60s 隧道里流过真实数据 = 隧道活着；探测超时多半是烂网毛刺，不算数
-            val trafficFresh = System.currentTimeMillis() - lastTrafficOk < 60_000
-            tunnelProbe = when {
-                ok -> "隧道正常"
-                trafficFresh -> "隧道正常(真实流量)"
-                else -> "隧道异常($detail)"
-            }
-            if (ok || trafficFresh) {
+            tunnelProbe = if (ok) "隧道正常" else "隧道异常($detail)"
+            if (ok) {
                 tunnelFails = 0
                 restartBackoff = 0      // 隧道恢复即重置退避
                 consecutiveUnhealthy = 0
             } else {
                 consecutiveUnhealthy++
-                // 华为 EMUI 会给退到后台的进程发 UDP 封禁（sendmsg: operation not permitted），
-                // 此时重启 usque 子进程没用——整个进程换代才能拿回 UDP 权限（实测 3 小时僵死 vs 换进程即愈）。
-                if (consecutiveUnhealthy >= 8) {
-                    dbg("tunnel dead ${consecutiveUnhealthy} probes, usque restarts didn't help -> recycle process")
+                // 连败 4 次说明不是普通掉线（重启 usque 也救不回，多半是 EMUI 进程级掐了 UDP）→ 整进程换代
+                if (consecutiveUnhealthy >= 4) {
+                    if (recycle("tunnel dead ${consecutiveUnhealthy} probes")) return
                     consecutiveUnhealthy = 0
-                    restartBackoff = 0
-                    lastUsqueRestart = 0
-                    stopUsque(usqueProc)
-                    usqueProc = null
-                    killStaleUsque()
-                    android.os.Process.killProcess(android.os.Process.myPid())
-                    return
-                }
-                if (++tunnelFails >= 5) {
+                    tunnelFails = 0
+                } else if (++tunnelFails >= 2) {
                     tunnelFails = 0
                     val now = System.currentTimeMillis()
                     // 指数退避 60s→2min→4min→…≤10min：换到 WARP 被封死的网络时不空转烧电；
-                    // 换网本身走 network-change 立即重启，不受退避影响，秒级恢复
+                    // 换网本身走 network-change / wifi-connected 立即重启，不受退避影响
                     val backoff = (60_000L shl restartBackoff).coerceAtMost(600_000L)
                     if (now - lastUsqueRestart > backoff) {
                         lastUsqueRestart = now
@@ -526,6 +577,32 @@ class ProxyService : Service() {
                 }
             }
         }
+    }
+
+    /**
+     * 整进程换代（START_STICKY 自动拉回 + 看门狗兜底）：EMUI 掐 UDP 是进程级毒化，换 usque 子进程没用。
+     * 90s 冷却（落盘，跨进程生效）防止 WARP 真挂时每轮探测都换进程空转。
+     */
+    private fun recycle(reason: String, force: Boolean = false): Boolean {
+        val now = System.currentTimeMillis()
+        val f = File(filesDir, "last_recycle")
+        val last = try { f.readText().trim().toLong() } catch (_: Exception) { 0L }
+        if (!force && now - last < 90_000) {
+            dbg("recycle skipped (cooldown ${(now - last) / 1000}s): $reason")
+            return false
+        }
+        try { f.writeText(now.toString()) } catch (_: Exception) {}
+        dbg("$reason -> recycle process now")
+        consecutiveUnhealthy = 0
+        restartBackoff = 0
+        lastUsqueRestart = 0
+        proxyFails = 0
+        tunnelFails = 0
+        stopUsque(usqueProc)
+        usqueProc = null
+        killStaleUsque()
+        android.os.Process.killProcess(android.os.Process.myPid())
+        return true
     }
 
     private fun serve(port: Int) {
