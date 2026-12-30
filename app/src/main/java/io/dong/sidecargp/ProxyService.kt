@@ -456,6 +456,8 @@ class ProxyService : Service() {
                     }
                 }
             } catch (_: Exception) {}
+            rotateIfNeeded("proxy.log")
+            rotateIfNeeded("usque.log")
             if (nowTick - lastTick > 20_000) {
                 // 循环间隔远大于 5 秒，说明刚被系统冻结后 thaw：QUIC 隧道必死，重启 usque；
                 // 直连 TCP 往往还活着，不能全关——全关等于让全网断几秒
@@ -503,7 +505,8 @@ class ProxyService : Service() {
 
     private fun probeLoop() {
         while (!stopFlag) {
-            Thread.sleep(15000)
+            // 8s 一轮：半死隧道/listener 卡死在 ~30s 内被发现，而不是 1~2 分钟
+            Thread.sleep(8000)
             // 代理监听口自检：accept 半死时 TCP 能连上但永远不回响应；5s 内拿不到响应行 = 卡死
             try {
                 val ps = Socket()
@@ -725,6 +728,29 @@ class ProxyService : Service() {
             lastError = "handle: ${e.message}"
             try { conn.close() } catch (_: Exception) {}
         }
+    }
+
+    // 日志封顶 256KB：多天运行防 proxy.log/usque.log 膨胀拖慢读取与新增段扫描。
+    // 原地保留尾部一半（跳过残行首），O_APPEND 的写入方（usque）下次追加落在保留尾之后。
+    private fun rotateIfNeeded(name: String) {
+        try {
+            val f = File(filesDir, name)
+            val len = f.length()
+            if (len <= 262_144) return
+            val keep = 131_072
+            val raf = java.io.RandomAccessFile(f, "rw")
+            raf.seek(len - keep)
+            val buf = ByteArray(keep)
+            val got = raf.read(buf)
+            if (got <= 0) { raf.close(); return }
+            var start = 0
+            while (start < got && buf[start] != '\n'.code.toByte()) start++
+            val data = buf.copyOfRange(start + 1, got)
+            raf.seek(0)
+            raf.write(data)
+            raf.setLength(data.size.toLong())
+            raf.close()
+        } catch (_: Exception) {}
     }
 
     private fun dbg(msg: String) {
