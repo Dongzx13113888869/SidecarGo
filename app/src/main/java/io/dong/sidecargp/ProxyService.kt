@@ -71,6 +71,7 @@ class ProxyService : Service() {
     @Volatile private var stopFlag = false
     @Volatile private var tunnelFails = 0
     @Volatile private var lastUsqueRestart = 0L
+    @Volatile private var lastWifiSsid: String? = null   // 上次处理过的 SSID，同 SSID 重复广播不重建隧道
     @Volatile private var lastTrafficOk = 0L          // 最近一次隧道里流过真实数据的时间（探测毛刺免误杀）
     private var restartBackoff = 0          // 隧道连败重启的指数退避档位（仅探测线程访问）
     private var wakeLock: android.os.PowerManager.WakeLock? = null
@@ -297,24 +298,40 @@ class ProxyService : Service() {
             dbg("network watch failed ${e.javaClass.simpleName}")
         }
         // Wi-Fi 切 SSID（如从 Chungjee 切到 zhixian-5G）时 network id 往往不变，onAvailable 不触发，
-        // usque 会抱着旧网络的死 socket 假死。监听 Wi-Fi 连接广播，连上就重建隧道。
+        // usque 会抱着旧网络的死 socket 假死。监听 Wi-Fi 连接广播，SSID 真变了才重建隧道。
         try {
+            lastWifiSsid = try {
+                getSystemService(android.net.wifi.WifiManager::class.java)
+                    ?.connectionInfo?.ssid
+                    ?.takeIf { it.isNotBlank() && !it.contains("unknown") }
+            } catch (_: Exception) { null }
             val rec = object : android.content.BroadcastReceiver() {
                 override fun onReceive(c: android.content.Context?, i: Intent?) {
                     val ni: android.net.NetworkInfo? = try {
                         @Suppress("DEPRECATION")
                         i?.getParcelableExtra(android.net.wifi.WifiManager.EXTRA_NETWORK_INFO)
                     } catch (_: Exception) { null }
-                    if (ni?.isConnected == true) {
-                        val now = System.currentTimeMillis()
-                        if (now - lastUsqueRestart > 8000) {
-                            lastUsqueRestart = now
-                            dbg("wifi connected, restart usque")
-                            thread(isDaemon = true) {
-                                restartUsque("wifi-connected")
-                                closeLiveSockets()
-                            }
-                        }
+                    if (ni?.isConnected != true) return
+                    val ssid: String? = try {
+                        @Suppress("DEPRECATION")
+                        val info: android.net.wifi.WifiInfo? =
+                            i?.getParcelableExtra(android.net.wifi.WifiManager.EXTRA_WIFI_INFO)
+                        info?.ssid?.takeIf { it.isNotBlank() && !it.contains("unknown") }
+                    } catch (_: Exception) { null }
+                    val now = System.currentTimeMillis()
+                    // 同 SSID 的重复广播（DHCP 续租、RSSI、supplicant 事件都会重发 CONNECTED）不重启：
+                    // 隧道真死了有 8s 端到端探测兜底；这里只负责「换了网络」这一件事
+                    if (ssid != null && ssid == lastWifiSsid) return
+                    // 刚启动/刚回收/thaw 刚重启过 usque 时，紧接着的广播不再重复重建（省 2~4s 断流）
+                    if (now - lastUsqueRestart < 15_000) {
+                        if (ssid != null) lastWifiSsid = ssid
+                        return
+                    }
+                    if (ssid != null) lastWifiSsid = ssid
+                    dbg("wifi connected ssid=${ssid ?: "?"}, restart usque")
+                    thread(isDaemon = true) {
+                        restartUsque("wifi-connected")
+                        closeLiveSockets()
                     }
                 }
             }
@@ -412,6 +429,9 @@ class ProxyService : Service() {
             usqueProc = p
             usqueRunning = true
             lastError = ""
+            // 记录启动时刻：Wi-Fi 广播等其它触发源 15s 内不再重复重建隧道
+            // （回收换进程/网络事件后 usque 刚起，紧接着的广播再 restart 一次纯属白断）
+            lastUsqueRestart = System.currentTimeMillis()
         } catch (e: Exception) {
             lastError = "usque 启动失败: ${e.message}"
             usqueRunning = false
